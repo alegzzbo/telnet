@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"crypto/aes"
 	"crypto/cipher"
@@ -76,10 +78,17 @@ var subcommands = map[string][]string{
 	"keys":      {"import", "export", "delete", "status"},
 }
 
+var (
+	sortedCmdsOnce  sync.Once
+	sortedCmdsCache []string
+)
+
 type Editor struct {
-	lines []string
-	row   int
-	col   int
+	lines    []string
+	row      int
+	col      int
+	rendered []string
+	ready    bool
 }
 
 type RingBuffer struct {
@@ -105,18 +114,18 @@ type HostConfig struct {
 	Alias         string   `json:"alias"`
 	Host          string   `json:"host"`
 	Port          string   `json:"port"`
-	KeepAlive     int      `json:"keepalive"`
+	KeepAlive     *int     `json:"keepalive,omitempty"`
 	KeepAliveType string   `json:"keepalive_type"` // "space_bs", "0x13", "0x00"
-	WaitTimeout   int      `json:"wait_timeout"`
+	WaitTimeout   *int     `json:"wait_timeout,omitempty"`
 	OnConnect     []string `json:"on_connect"`
 }
 
 // DefaultsConfig задаёт значения keepalive по умолчанию для всех хостов.
 // Приоритет: хост-конфиг > флаг CLI > defaults из JSON > встроенные значения.
 type DefaultsConfig struct {
-	KeepAlive     int    `json:"keepalive"`
+	KeepAlive     *int   `json:"keepalive,omitempty"`
 	KeepAliveType string `json:"keepalive_type"`
-	WaitTimeout   int    `json:"wait_timeout"`
+	WaitTimeout   *int   `json:"wait_timeout,omitempty"`
 }
 
 type ConfigFile struct {
@@ -129,6 +138,8 @@ type CompiledRule struct {
 	Re          *regexp.Regexp
 	GroupColors []string // индекс = номер группы (0 = весь match); значение = ANSI-код или ""
 }
+
+func intPtr(v int) *int { return &v }
 
 var (
 	oldState *term.State
@@ -152,7 +163,8 @@ var (
 	inputLocked        int32 // atomic: счётчик активных on_connect-скриптов (>0 = ввод заблокирован)
 	inEscapeMode       int32 // atomic: 1 = escape mode active, readerLoop не пишет в stdout
 	secretsAvailable   = true
-	lastOutput         = NewRingBuffer(8192)
+	lastOutput         = NewRingBuffer(64 * 1024)
+	outputNotify       = make(chan struct{}, 1)
 	globalWaitTimeout  int
 	currentWaitTimeout int
 	cachedGCM          cipher.AEAD
@@ -165,6 +177,7 @@ var (
 
 var (
 	connMu      sync.Mutex
+	writeMu     sync.Mutex
 	connCtx     context.Context
 	connCancel  context.CancelFunc
 	pendMu      sync.Mutex
@@ -186,7 +199,9 @@ func closeConn() {
 	conn = nil
 	if connCancel != nil {
 		connCancel()
+		connCancel = nil
 	}
+	connCtx = nil
 	connMu.Unlock()
 	if c != nil {
 		c.Close()
@@ -202,8 +217,19 @@ func clearConnIf(c net.Conn) bool {
 	conn = nil
 	if connCancel != nil {
 		connCancel()
+		connCancel = nil
 	}
+	connCtx = nil
 	return true
+}
+
+func writeConn(c net.Conn, data []byte) (int, error) {
+	if c == nil {
+		return 0, net.ErrClosed
+	}
+	writeMu.Lock()
+	defer writeMu.Unlock()
+	return c.Write(data)
 }
 
 func eol() string {
@@ -232,6 +258,9 @@ func emit(s string) {
 }
 
 func NewRingBuffer(size int) *RingBuffer {
+	if size < 1 {
+		size = 1
+	}
 	return &RingBuffer{
 		data: make([]byte, size),
 		size: size,
@@ -299,12 +328,14 @@ func (r *RingBuffer) Since(snapshot int64) string {
 }
 
 func sortedCmds() []string {
-	keys := make([]string, 0, len(commands))
-	for k := range commands {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
+	sortedCmdsOnce.Do(func() {
+		sortedCmdsCache = make([]string, 0, len(commands))
+		for k := range commands {
+			sortedCmdsCache = append(sortedCmdsCache, k)
+		}
+		sort.Strings(sortedCmdsCache)
+	})
+	return sortedCmdsCache
 }
 
 func autocomplete(input string) (string, []string) {
@@ -344,6 +375,9 @@ func getInlineHelp(line string) string {
 // parseCSI разбирает ESC [ params final / ESC O final начиная с chunk[i]==27.
 // ok=false — не CSI/SS3. next — индекс последнего байта последовательности.
 func parseCSI(chunk []byte, i int) (params string, final byte, next int, ok bool) {
+	if i < 0 || i >= len(chunk) {
+		return "", 0, i, false
+	}
 	if i+1 >= len(chunk) || (chunk[i+1] != '[' && chunk[i+1] != 'O') {
 		return "", 0, i, false
 	}
@@ -352,13 +386,14 @@ func parseCSI(chunk []byte, i int) (params string, final byte, next int, ok bool
 		j++
 	}
 	if j >= len(chunk) {
-		return "", 0, len(chunk) - 1, true // неполная — отбрасываем
+		return "", 0, i, false
 	}
 	return string(chunk[i+2 : j]), chunk[j], j, true
 }
 
 func readLineInteractive(stdinChan <-chan []byte, history *[]string) (string, bool) {
 	var line []byte
+	var pendingInput []byte
 	cursor := 0
 	hIndex := len(*history)
 
@@ -392,6 +427,10 @@ func readLineInteractive(stdinChan <-chan []byte, history *[]string) (string, bo
 		chunk, ok := <-stdinChan
 		if !ok {
 			return "", false
+		}
+		if len(pendingInput) > 0 {
+			chunk = append(pendingInput, chunk...)
+			pendingInput = nil
 		}
 
 		for i := 0; i < len(chunk); i++ {
@@ -448,8 +487,12 @@ func readLineInteractive(stdinChan <-chan []byte, history *[]string) (string, bo
 
 			case b == 0x08 || b == 0x7f:
 				if cursor > 0 {
-					line = append(line[:cursor-1], line[cursor:]...)
-					cursor--
+					_, size := utf8.DecodeLastRune(line[:cursor])
+					if size < 1 {
+						size = 1
+					}
+					line = append(line[:cursor-size], line[cursor:]...)
+					cursor -= size
 					redraw()
 				}
 
@@ -469,6 +512,10 @@ func readLineInteractive(stdinChan <-chan []byte, history *[]string) (string, bo
 			case b == 27:
 				params, final, next, isCSI := parseCSI(chunk, i)
 				if !isCSI {
+					if i+1 >= len(chunk) || (chunk[i+1] == '[' || chunk[i+1] == 'O') {
+						pendingInput = append(pendingInput, chunk[i:]...)
+						i = len(chunk)
+					}
 					continue
 				}
 				i = next
@@ -491,11 +538,13 @@ func readLineInteractive(stdinChan <-chan []byte, history *[]string) (string, bo
 					cursor = len(line)
 				case 'C':
 					if cursor < len(line) {
-						cursor++
+						_, size := utf8.DecodeRune(line[cursor:])
+						cursor += size
 					}
 				case 'D':
 					if cursor > 0 {
-						cursor--
+						_, size := utf8.DecodeLastRune(line[:cursor])
+						cursor -= size
 					}
 				case 'H':
 					cursor = 0
@@ -509,15 +558,29 @@ func readLineInteractive(stdinChan <-chan []byte, history *[]string) (string, bo
 						cursor = len(line)
 					case "3":
 						if cursor < len(line) {
-							line = append(line[:cursor], line[cursor+1:]...)
+							_, size := utf8.DecodeRune(line[cursor:])
+							line = append(line[:cursor], line[cursor+size:]...)
 						}
 					}
 				}
 				redraw()
 
-			case b >= 32 && b <= 126:
-				line = append(line[:cursor], append([]byte{b}, line[cursor:]...)...)
-				cursor++
+			case (b >= 32 && b <= 126) || b >= 0x80:
+				size := 1
+				if b >= 0x80 {
+					if !utf8.FullRune(chunk[i:]) {
+						pendingInput = append(pendingInput, chunk[i:]...)
+						i = len(chunk)
+						continue
+					}
+					_, size = utf8.DecodeRune(chunk[i:])
+				}
+				insert := chunk[i : i+size]
+				line = append(line, make([]byte, size)...)
+				copy(line[cursor+size:], line[cursor:len(line)-size])
+				copy(line[cursor:cursor+size], insert)
+				cursor += size
+				i += size - 1
 				redraw()
 			}
 		}
@@ -817,6 +880,9 @@ func expandForEdit(cmds []string) []string {
 
 // Expect funcs
 func parseWaitCommand(cmd string, prefix string, def int) (string, int) {
+	if !strings.HasPrefix(cmd, prefix) {
+		return cmd, def
+	}
 	s := cmd[len(prefix):]
 
 	last := strings.LastIndex(s, ":")
@@ -845,20 +911,30 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 
 // waitFor ждёт совпадения только в данных, пришедших после snap.
 func waitFor(ctx context.Context, match func(string) bool, snap int64, timeout int) bool {
-	start := time.Now()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	var timeoutCh <-chan time.Time
+	var timeoutTimer *time.Timer
+	if timeout > 0 {
+		timeoutTimer = time.NewTimer(time.Duration(timeout) * time.Second)
+		defer timeoutTimer.Stop()
+		timeoutCh = timeoutTimer.C
+	}
 
 	for {
 		if match(lastOutput.Since(snap)) {
 			return true
 		}
-		if ctx.Err() != nil {
+
+		select {
+		case <-ctx.Done():
 			return false
-		}
-		if timeout > 0 && time.Since(start) > time.Duration(timeout)*time.Second {
+		case <-timeoutCh:
 			return false
-		}
-		if !sleepCtx(ctx, 100*time.Millisecond) {
-			return false
+		case <-outputNotify:
+			// Проверка совпадения выполняется в начале следующей итерации.
+		case <-ticker.C:
 		}
 	}
 }
@@ -881,7 +957,7 @@ func mergeHostConfig(old HostConfig, new HostConfig) HostConfig {
 		result.Alias = new.Alias
 	}
 
-	if new.KeepAlive != 0 {
+	if new.KeepAlive != nil {
 		result.KeepAlive = new.KeepAlive
 	}
 
@@ -889,7 +965,7 @@ func mergeHostConfig(old HostConfig, new HostConfig) HostConfig {
 		result.KeepAliveType = new.KeepAliveType
 	}
 
-	if new.WaitTimeout != 0 {
+	if new.WaitTimeout != nil {
 		result.WaitTimeout = new.WaitTimeout
 	}
 
@@ -903,6 +979,9 @@ func mergeHostConfig(old HostConfig, new HostConfig) HostConfig {
 func saveHostToConfig(hostcfg HostConfig) error {
 	// 🔥 всегда читаем свежий файл
 	data, err := os.ReadFile(configPath)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("read config: %w", err)
+	}
 
 	var diskConfig ConfigFile
 
@@ -964,21 +1043,25 @@ func saveHostToConfig(hostcfg HostConfig) error {
 }
 
 func writeConfigAtomic(path string, data []byte) error {
-	tmp := path + ".tmp"
-
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	tmpFile, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(data); err != nil {
-		f.Close()
+	tmp := tmpFile.Name()
+	defer os.Remove(tmp)
+	if err := tmpFile.Chmod(0600); err != nil {
+		tmpFile.Close()
 		return err
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
+	if _, err := tmpFile.Write(data); err != nil {
+		tmpFile.Close()
 		return err
 	}
-	if err := f.Close(); err != nil {
+	if err := tmpFile.Sync(); err != nil {
+		tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
 		return err
 	}
 
@@ -1025,12 +1108,14 @@ func loadFullConfig() {
 		return
 	}
 
+	configCache = ConfigFile{}
 	data, err := os.ReadFile(configPath)
 	if err == nil {
-		configCache = ConfigFile{}
 		if err := json.Unmarshal(data, &configCache); err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: failed to parse config: %v\r\n", err)
 		}
+	} else if !os.IsNotExist(err) {
+		fmt.Fprintf(os.Stderr, "Warning: failed to read config: %v\r\n", err)
 	}
 
 	configLoaded = true
@@ -1155,6 +1240,8 @@ func applyColors(text string) string {
 
 func readLineRaw(stdinChan <-chan []byte) string {
 	var lineData []byte
+	timeout := time.NewTimer(5 * time.Minute)
+	defer timeout.Stop()
 
 	for {
 		select {
@@ -1162,6 +1249,13 @@ func readLineRaw(stdinChan <-chan []byte) string {
 			if !ok {
 				return string(lineData)
 			}
+			if !timeout.Stop() {
+				select {
+				case <-timeout.C:
+				default:
+				}
+			}
+			timeout.Reset(5 * time.Minute)
 
 			for i := 0; i < len(chunk); i++ {
 				b := chunk[i]
@@ -1187,7 +1281,7 @@ func readLineRaw(stdinChan <-chan []byte) string {
 				}
 			}
 
-		case <-time.After(5 * time.Minute):
+		case <-timeout.C:
 			pln("\r\n[timeout waiting input]")
 			return string(lineData)
 		}
@@ -1319,7 +1413,7 @@ func runOnConnectCommands(ctx context.Context, c net.Conn, commands []string, de
 		}
 
 		snap = lastOutput.TotalWritten()
-		if _, err := c.Write([]byte(cmd + "\r\n")); err != nil {
+		if _, err := writeConn(c, []byte(cmd+"\r\n")); err != nil {
 			return
 		}
 		if !sleepCtx(ctx, 200*time.Millisecond) {
@@ -1354,7 +1448,7 @@ func sendWindowSize(conn net.Conn) {
 	buf = append(buf, escaped...)
 	buf = append(buf, IAC, SE)
 
-	conn.Write(buf)
+	_, _ = writeConn(conn, buf)
 }
 
 func handleIAC(conn net.Conn, data []byte) {
@@ -1368,13 +1462,13 @@ func handleIAC(conn net.Conn, data []byte) {
 	case DO:
 		if opt == NAWS {
 			atomic.StoreInt32(&nawsActive, 1)
-			conn.Write([]byte{IAC, WILL, NAWS})
+			_, _ = writeConn(conn, []byte{IAC, WILL, NAWS})
 			sendWindowSize(conn)
 		} else {
-			conn.Write([]byte{IAC, WONT, opt})
+			_, _ = writeConn(conn, []byte{IAC, WONT, opt})
 		}
 	case WILL:
-		conn.Write([]byte{IAC, DO, opt})
+		_, _ = writeConn(conn, []byte{IAC, DO, opt})
 	}
 }
 
@@ -1435,14 +1529,18 @@ func connect() error {
 }
 
 func applyHostConfig(cfg *HostConfig) {
-	if cfg != nil && cfg.KeepAlive > 0 {
-		keepaliveDuration = time.Duration(cfg.KeepAlive) * time.Second
+	if cfg != nil && cfg.KeepAlive != nil {
+		if *cfg.KeepAlive > 0 {
+			keepaliveDuration = time.Duration(*cfg.KeepAlive) * time.Second
+		} else {
+			keepaliveDuration = 0
+		}
 	} else {
 		keepaliveDuration = time.Duration(globalKeepalive) * time.Second
 	}
 
-	if cfg != nil && cfg.WaitTimeout > 0 {
-		currentWaitTimeout = cfg.WaitTimeout
+	if cfg != nil && cfg.WaitTimeout != nil {
+		currentWaitTimeout = *cfg.WaitTimeout
 	} else {
 		currentWaitTimeout = globalWaitTimeout
 	}
@@ -1476,13 +1574,31 @@ func applyHostConfig(cfg *HostConfig) {
 }
 
 func (e *Editor) redraw() {
-	fmt.Print("\033[H\033[2J")
-
-	pln("--- INSERT MODE (Ctrl+D save, Ctrl+C cancel) ---")
-
-	for _, line := range e.lines {
-		pln(line)
+	if !e.ready {
+		fmt.Print("\033[H\033[2J")
+		pln("--- INSERT MODE (Ctrl+D save, Ctrl+C cancel) ---")
+		e.ready = true
 	}
+
+	oldLines := e.rendered
+	maxLines := len(oldLines)
+	if len(e.lines) > maxLines {
+		maxLines = len(e.lines)
+	}
+	for i := 0; i < maxLines; i++ {
+		line := ""
+		if i < len(e.lines) {
+			line = e.lines[i]
+		}
+		oldLine := ""
+		if i < len(oldLines) {
+			oldLine = oldLines[i]
+		}
+		if line != oldLine || i >= len(oldLines) {
+			fmt.Printf("\033[%d;1H\033[2K%s", i+2, line)
+		}
+	}
+	e.rendered = append(e.rendered[:0], e.lines...)
 
 	// +2 потому что:
 	// 1 строка — header
@@ -1492,6 +1608,7 @@ func (e *Editor) redraw() {
 
 func runEditor(stdinChan <-chan []byte, initial []string) ([]string, bool) {
 	e := Editor{lines: append([]string(nil), initial...)}
+	var pendingInput []byte
 	if len(e.lines) == 0 {
 		e.lines = []string{""}
 	}
@@ -1508,6 +1625,10 @@ func runEditor(stdinChan <-chan []byte, initial []string) ([]string, bool) {
 		chunk, ok := <-stdinChan
 		if !ok {
 			return nil, false
+		}
+		if len(pendingInput) > 0 {
+			chunk = append(pendingInput, chunk...)
+			pendingInput = nil
 		}
 
 		for i := 0; i < len(chunk); i++ {
@@ -1538,8 +1659,9 @@ func runEditor(stdinChan <-chan []byte, initial []string) ([]string, bool) {
 			case b == 0x08 || b == 0x7f:
 				if e.col > 0 {
 					line := e.lines[e.row]
-					e.lines[e.row] = line[:e.col-1] + line[e.col:]
-					e.col--
+					_, size := utf8.DecodeLastRuneInString(line[:e.col])
+					e.lines[e.row] = line[:e.col-size] + line[e.col:]
+					e.col -= size
 				} else if e.row > 0 {
 					prev := e.lines[e.row-1]
 					e.lines[e.row-1] = prev + e.lines[e.row]
@@ -1552,6 +1674,10 @@ func runEditor(stdinChan <-chan []byte, initial []string) ([]string, bool) {
 			case b == 27:
 				params, final, next, isCSI := parseCSI(chunk, i)
 				if !isCSI {
+					if i+1 >= len(chunk) || (chunk[i+1] == '[' || chunk[i+1] == 'O') {
+						pendingInput = append(pendingInput, chunk[i:]...)
+						i = len(chunk)
+					}
 					continue
 				}
 				i = next
@@ -1569,11 +1695,13 @@ func runEditor(stdinChan <-chan []byte, initial []string) ([]string, bool) {
 					}
 				case 'C':
 					if e.col < len(e.lines[e.row]) {
-						e.col++
+						_, size := utf8.DecodeRuneInString(e.lines[e.row][e.col:])
+						e.col += size
 					}
 				case 'D':
 					if e.col > 0 {
-						e.col--
+						_, size := utf8.DecodeLastRuneInString(e.lines[e.row][:e.col])
+						e.col -= size
 					}
 				case 'H':
 					e.col = 0
@@ -1588,7 +1716,8 @@ func runEditor(stdinChan <-chan []byte, initial []string) ([]string, bool) {
 					case "3":
 						if e.col < len(e.lines[e.row]) {
 							line := e.lines[e.row]
-							e.lines[e.row] = line[:e.col] + line[e.col+1:]
+							_, size := utf8.DecodeRuneInString(line[e.col:])
+							e.lines[e.row] = line[:e.col] + line[e.col+size:]
 						}
 					case "5":
 						e.row = 0
@@ -1600,10 +1729,20 @@ func runEditor(stdinChan <-chan []byte, initial []string) ([]string, bool) {
 				}
 				e.redraw()
 
-			case b >= 32 && b <= 126:
+			case (b >= 32 && b <= 126) || b >= 0x80:
+				size := 1
+				if b >= 0x80 {
+					if !utf8.FullRune(chunk[i:]) {
+						pendingInput = append(pendingInput, chunk[i:]...)
+						i = len(chunk)
+						continue
+					}
+					_, size = utf8.DecodeRune(chunk[i:])
+				}
 				line := e.lines[e.row]
-				e.lines[e.row] = line[:e.col] + string(b) + line[e.col:]
-				e.col++
+				e.lines[e.row] = line[:e.col] + string(chunk[i:i+size]) + line[e.col:]
+				e.col += size
+				i += size - 1
 				e.redraw()
 			}
 		}
@@ -1684,9 +1823,9 @@ func escapeMode(stdinChan <-chan []byte) bool {
 				Alias:         alias,
 				Host:          host,
 				Port:          port,
-				KeepAlive:     int(keepaliveDuration.Seconds()),
+				KeepAlive:     intPtr(int(keepaliveDuration.Seconds())),
 				KeepAliveType: keepaliveType,
-				WaitTimeout:   currentWaitTimeout,
+				WaitTimeout:   intPtr(currentWaitTimeout),
 			}
 
 			existing, ok := findHostConfig(addr)
@@ -1894,9 +2033,9 @@ func escapeMode(stdinChan <-chan []byte) bool {
 					cfg = HostConfig{
 						Host:          host,
 						Port:          port,
-						KeepAlive:     int(keepaliveDuration.Seconds()),
+						KeepAlive:     intPtr(int(keepaliveDuration.Seconds())),
 						KeepAliveType: keepaliveType,
-						WaitTimeout:   currentWaitTimeout,
+						WaitTimeout:   intPtr(currentWaitTimeout),
 					}
 					initial = []string{""}
 				}
@@ -1950,26 +2089,68 @@ func escapeMode(stdinChan <-chan []byte) bool {
 
 func readerLoop(c net.Conn) {
 	var tBuf []byte
+	var colorPending []byte
 	buf := make([]byte, 4096)
+	disconnect := func() {
+		if clearConnIf(c) {
+			if len(colorPending) > 0 {
+				emit(applyColors(string(colorPending)))
+				colorPending = nil
+			}
+			c.Close()
+			fmt.Printf("\r\n%sConnection closed by remote host.%s\r\n", ColorRed, ColorReset)
+			select {
+			case serverDisconnect <- struct{}{}:
+			default:
+			}
+		}
+	}
 
 	flush := func(chunk []byte) {
 		out := string(chunk)
 		lastOutput.Write(chunk)
-		emit(applyColors(out))
+		select {
+		case outputNotify <- struct{}{}:
+		default:
+		}
+		colorRulesMutex.RLock()
+		hasRules := len(colorRules) > 0
+		colorRulesMutex.RUnlock()
+		if !hasRules {
+			if len(colorPending) > 0 {
+				emit(applyColors(string(colorPending)))
+				colorPending = nil
+			}
+			emit(out)
+			return
+		}
+		colorPending = append(colorPending, out...)
+		cut := bytes.LastIndexByte(colorPending, '\n')
+		if cut < 0 && len(colorPending) <= 4096 {
+			return
+		}
+		if cut < 0 {
+			cut = len(colorPending) - 4096
+		} else {
+			cut++
+		}
+		emit(applyColors(string(colorPending[:cut])))
+		colorPending = colorPending[cut:]
 	}
+	defer func() {
+		if len(colorPending) > 0 {
+			emit(applyColors(string(colorPending)))
+		}
+	}()
 
 	for {
 		n, err := c.Read(buf)
-		if err != nil {
-			if clearConnIf(c) {
-				c.Close()
-				fmt.Printf("\r\n%sConnection closed by remote host.%s\r\n", ColorRed, ColorReset)
-				select {
-				case serverDisconnect <- struct{}{}:
-				default:
-				}
-			}
+		if n == 0 && err != nil {
+			disconnect()
 			return
+		}
+		if n == 0 {
+			continue
 		}
 
 		tBuf = append(tBuf, buf[:n]...)
@@ -1977,6 +2158,10 @@ func readerLoop(c net.Conn) {
 		if len(tBuf) > 1024*1024 {
 			fmt.Fprintf(os.Stderr, "\r\n%sWarning: receive buffer overflow, discarding data%s\r\n", ColorYellow, ColorReset)
 			tBuf = nil
+			if err != nil {
+				disconnect()
+				return
+			}
 			continue
 		}
 
@@ -2033,6 +2218,10 @@ func readerLoop(c net.Conn) {
 		}
 
 		tBuf = tBuf[i:]
+		if err != nil {
+			disconnect()
+			return
+		}
 	}
 }
 
@@ -2098,8 +2287,8 @@ func main() {
 	// keepalive: явный CLI > JSON defaults > встроенный
 	if cliKeepaliveSet {
 		globalKeepalive = *keepaliveFlag
-	} else if jsonDefaults.KeepAlive != 0 {
-		globalKeepalive = jsonDefaults.KeepAlive
+	} else if jsonDefaults.KeepAlive != nil {
+		globalKeepalive = *jsonDefaults.KeepAlive
 	} else {
 		globalKeepalive = builtinKeepalive
 	}
@@ -2113,8 +2302,8 @@ func main() {
 		globalKeepaliveType = builtinKeepaliveType
 	}
 
-	if jsonDefaults.WaitTimeout != 0 {
-		globalWaitTimeout = jsonDefaults.WaitTimeout
+	if jsonDefaults.WaitTimeout != nil {
+		globalWaitTimeout = *jsonDefaults.WaitTimeout
 	} else {
 		globalWaitTimeout = builtinWaitTimeout
 	}
@@ -2184,6 +2373,29 @@ func main() {
 		defer idleTimer.Stop()
 	}
 
+	sendInput := func(data []byte) {
+		if len(data) == 0 || atomic.LoadInt32(&inputLocked) > 0 {
+			return
+		}
+
+		if idleTimer != nil {
+			if !idleTimer.Stop() {
+				select {
+				case <-idleTimer.C:
+				default:
+				}
+			}
+			idleTimer.Reset(keepaliveDuration)
+		}
+
+		if c := getConn(); c != nil {
+			if _, err := writeConn(c, normalizeInput(data)); err != nil {
+				fmt.Printf("\r\n%sWrite error: connection lost.%s\r\n", ColorRed, ColorReset)
+				closeConn()
+			}
+		}
+	}
+
 	for {
 		select {
 		case <-serverDisconnect:
@@ -2201,7 +2413,7 @@ func main() {
 					payload = []byte{' ', 0x08}
 				}
 
-				if _, err := c.Write(payload); err != nil {
+				if _, err := writeConn(c, payload); err != nil {
 					fmt.Printf("\r\n%sWrite error: connection lost.%s\r\n", ColorRed, ColorReset)
 					closeConn()
 				}
@@ -2216,42 +2428,19 @@ func main() {
 				continue
 			}
 
-			if bytesContain(data, ESCAPE) {
+			for len(data) > 0 {
+				idx := bytes.IndexByte(data, ESCAPE)
+				if idx < 0 {
+					sendInput(data)
+					break
+				}
+
+				sendInput(data[:idx])
 				if shouldExit := escapeMode(stdinChan); shouldExit {
 					return
 				}
-				continue
-			}
-
-			if atomic.LoadInt32(&inputLocked) > 0 {
-				continue
-			}
-
-			if idleTimer != nil {
-				if !idleTimer.Stop() {
-					select {
-					case <-idleTimer.C:
-					default:
-					}
-				}
-				idleTimer.Reset(keepaliveDuration)
-			}
-
-			if c := getConn(); c != nil {
-				if _, err := c.Write(normalizeInput(data)); err != nil {
-					fmt.Printf("\r\n%sWrite error: connection lost.%s\r\n", ColorRed, ColorReset)
-					closeConn()
-				}
+				data = data[idx+1:]
 			}
 		}
 	}
-}
-
-func bytesContain(data []byte, b byte) bool {
-	for _, x := range data {
-		if x == b {
-			return true
-		}
-	}
-	return false
 }

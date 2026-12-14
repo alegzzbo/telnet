@@ -2,11 +2,34 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+type finalDataConn struct {
+	data []byte
+	read bool
+}
+
+func (c *finalDataConn) Read(p []byte) (int, error) {
+	if c.read {
+		return 0, io.EOF
+	}
+	c.read = true
+	return copy(p, c.data), io.EOF
+}
+func (c *finalDataConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (c *finalDataConn) Close() error                     { return nil }
+func (c *finalDataConn) LocalAddr() net.Addr              { return nil }
+func (c *finalDataConn) RemoteAddr() net.Addr             { return nil }
+func (c *finalDataConn) SetDeadline(time.Time) error      { return nil }
+func (c *finalDataConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *finalDataConn) SetWriteDeadline(time.Time) error { return nil }
 
 func TestParseWaitCommand(t *testing.T) {
 	cases := []struct {
@@ -24,6 +47,9 @@ func TestParseWaitCommand(t *testing.T) {
 		if p != c.pat || to != c.timeout {
 			t.Errorf("%q => %q,%d; want %q,%d", c.in, p, to, c.pat, c.timeout)
 		}
+	}
+	if got, timeout := parseWaitCommand("command", "wait:", 7); got != "command" || timeout != 7 {
+		t.Fatalf("invalid prefix => %q,%d", got, timeout)
 	}
 }
 
@@ -43,6 +69,31 @@ func TestRingBuffer(t *testing.T) {
 	}
 }
 
+func TestRingBufferZeroSize(t *testing.T) {
+	r := NewRingBuffer(0)
+	r.Write([]byte("x"))
+	if got := r.String(); got != "x" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestReaderLoopFlushesDataReturnedWithEOF(t *testing.T) {
+	oldConn, oldOutput := conn, lastOutput
+	defer func() { conn, lastOutput = oldConn, oldOutput }()
+
+	c := &finalDataConn{data: []byte("tail")}
+	conn = c
+	lastOutput = NewRingBuffer(64)
+	readerLoop(c)
+	if got := lastOutput.String(); got != "tail" {
+		t.Fatalf("got %q", got)
+	}
+	select {
+	case <-serverDisconnect:
+	default:
+	}
+}
+
 func TestNormalizeInput(t *testing.T) {
 	got := normalizeInput([]byte{'a', '\r', 0x7f, IAC})
 	want := []byte{'a', '\r', '\n', 0x08, IAC, IAC}
@@ -58,6 +109,73 @@ func TestNormalizeAddr(t *testing.T) {
 		if got := normalizeAddr(in, "23"); got != want {
 			t.Errorf("%s => %s want %s", in, got, want)
 		}
+	}
+}
+
+func TestParseCSIIncomplete(t *testing.T) {
+	if _, _, _, ok := parseCSI(nil, 0); ok {
+		t.Fatal("empty CSI input reported as complete")
+	}
+	if _, _, _, ok := parseCSI([]byte{27, '[', '1'}, 0); ok {
+		t.Fatal("incomplete CSI sequence reported as complete")
+	}
+
+	params, final, next, ok := parseCSI([]byte{27, '[', '1', '~'}, 0)
+	if !ok || params != "1" || final != '~' || next != 3 {
+		t.Fatalf("parsed CSI as %q,%q,%d,%v", params, final, next, ok)
+	}
+}
+
+func TestReadLineInteractivePreservesSplitCSI(t *testing.T) {
+	input := make(chan []byte, 2)
+	input <- []byte{27}
+	input <- []byte{'[', 'D', 'a', '\r'}
+	close(input)
+
+	line, ok := readLineInteractive(input, &[]string{})
+	if !ok || line != "a" {
+		t.Fatalf("read line = %q, ok=%v", line, ok)
+	}
+}
+
+func TestReadLineInteractivePreservesSplitUTF8(t *testing.T) {
+	input := make(chan []byte, 2)
+	input <- []byte{0xd0}
+	input <- []byte{0x90, '\r'}
+	close(input)
+
+	line, ok := readLineInteractive(input, &[]string{})
+	if !ok || line != "А" {
+		t.Fatalf("read line = %q, ok=%v", line, ok)
+	}
+}
+
+func TestLoadFullConfigClearsCacheWhenFileMissing(t *testing.T) {
+	oldPath, oldCache, oldLoaded := configPath, configCache, configLoaded
+	defer func() {
+		configPath, configCache, configLoaded = oldPath, oldCache, oldLoaded
+	}()
+
+	configPath = filepath.Join(t.TempDir(), "missing.json")
+	configCache = ConfigFile{Hosts: []HostConfig{{Host: "stale.example"}}}
+	configLoaded = false
+
+	loadFullConfig()
+	if len(configCache.Hosts) != 0 {
+		t.Fatalf("stale config remained after missing file: %+v", configCache.Hosts)
+	}
+}
+
+func TestHostConfigPreservesExplicitZeroValues(t *testing.T) {
+	var cfg HostConfig
+	if err := json.Unmarshal([]byte(`{"host":"example","keepalive":0,"wait_timeout":0}`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.KeepAlive == nil || *cfg.KeepAlive != 0 {
+		t.Fatalf("keepalive = %#v", cfg.KeepAlive)
+	}
+	if cfg.WaitTimeout == nil || *cfg.WaitTimeout != 0 {
+		t.Fatalf("wait_timeout = %#v", cfg.WaitTimeout)
 	}
 }
 
@@ -84,7 +202,11 @@ func TestOnConnectScript(t *testing.T) {
 	defer ln.Close()
 	got := make(chan string, 4)
 	go func() {
-		s, _ := ln.Accept()
+		s, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer s.Close()
 		s.Write([]byte("login: "))
 		buf := make([]byte, 64)
 		n, _ := s.Read(buf)
