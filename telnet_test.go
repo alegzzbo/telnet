@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -91,6 +93,135 @@ func TestReaderLoopFlushesDataReturnedWithEOF(t *testing.T) {
 	select {
 	case <-serverDisconnect:
 	default:
+	}
+}
+
+func TestReaderLoopEmitsPartialLineImmediatelyWithColorRules(t *testing.T) {
+	oldConn, oldOutput, oldStdout := conn, lastOutput, os.Stdout
+	colorRulesMutex.Lock()
+	oldRules := colorRules
+	colorRules = []CompiledRule{
+		{Re: regexp.MustCompile(`ERR`), GroupColors: []string{ColorRed}},
+		{Re: regexp.MustCompile(`Router#`), GroupColors: []string{ColorGreen}},
+	}
+	colorRulesMutex.Unlock()
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+
+	defer func() {
+		os.Stdout = oldStdout
+		_ = w.Close()
+		_ = r.Close()
+		colorRulesMutex.Lock()
+		colorRules = oldRules
+		colorRulesMutex.Unlock()
+		conn, lastOutput = oldConn, oldOutput
+		select {
+		case <-serverDisconnect:
+		default:
+		}
+	}()
+
+	client, server := net.Pipe()
+	conn = client
+	lastOutput = NewRingBuffer(1024)
+
+	outCh := make(chan string, 8)
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		buf := make([]byte, 1024)
+		for {
+			n, err := r.Read(buf)
+			if n > 0 {
+				outCh <- string(buf[:n])
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		readerLoop(client)
+	}()
+
+	waitForOut := func(substr string) string {
+		t.Helper()
+		var collected strings.Builder
+		deadline := time.After(2 * time.Second)
+		for {
+			if strings.Contains(collected.String(), substr) {
+				return collected.String()
+			}
+			select {
+			case chunk, ok := <-outCh:
+				if !ok {
+					t.Fatalf("stdout closed before seeing %q; got %q", substr, collected.String())
+				}
+				collected.WriteString(chunk)
+			case <-deadline:
+				t.Fatalf("timed out waiting for %q; got %q", substr, collected.String())
+			}
+		}
+	}
+
+	if _, err := server.Write([]byte("ERR line\r\nRouter# ")); err != nil {
+		t.Fatal(err)
+	}
+	got := waitForOut(ColorGreen + "Router#" + ColorReset + " ")
+	if !strings.Contains(got, ColorRed+"ERR"+ColorReset+" line\r\n") {
+		t.Fatalf("expected colored ERR line, got %q", got)
+	}
+
+	// Simulate interactive echo / device history recall without trailing newline.
+	if _, err := server.Write([]byte("show version")); err != nil {
+		t.Fatal(err)
+	}
+	waitForOut("show version")
+
+	_ = server.Close()
+	<-loopDone
+	_ = w.Close()
+	<-readDone
+}
+
+func TestReadLineInteractiveHistory(t *testing.T) {
+	history := []string{"status", "connect router"}
+
+	input := make(chan []byte, 10)
+	input <- []byte{27, '[', 'A'} // connect router
+	input <- []byte{27, '[', 'A'} // status
+	input <- []byte{27, '[', 'A'} // stay at status
+	input <- []byte{27, '[', 'B'} // connect router
+	input <- []byte{'\r'}
+	close(input)
+
+	line, ok := readLineInteractive(input, &history)
+	if !ok || line != "connect router" {
+		t.Fatalf("got %q, ok=%v; want %q", line, ok, "connect router")
+	}
+
+	// SS3 and split ESC sequences + down past end resets to empty line.
+	input2 := make(chan []byte, 10)
+	input2 <- []byte{27}
+	input2 <- []byte{'O', 'A'}     // connect router
+	input2 <- []byte{27, '[', 'B'} // empty
+	input2 <- []byte{27}           // split ESC
+	input2 <- []byte{'[', 'A'}     // connect router
+	input2 <- []byte{27, 'O', 'A'} // status
+	input2 <- []byte{'\r'}
+	close(input2)
+
+	line2, ok2 := readLineInteractive(input2, &history)
+	if !ok2 || line2 != "status" {
+		t.Fatalf("got %q, ok=%v; want %q", line2, ok2, "status")
 	}
 }
 

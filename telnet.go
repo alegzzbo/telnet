@@ -401,10 +401,10 @@ func readLineInteractive(stdinChan <-chan []byte, history *[]string) (string, bo
 		fmt.Print("\r\033[K")
 		prompt := fmt.Sprintf("%stelnet>%s %s", ColorYellow, ColorReset, string(line))
 		help := getInlineHelp(string(line))
-		back := len(line) - cursor
+		back := utf8.RuneCount(line[cursor:])
 		if help != "" {
 			fmt.Printf("%s  %s%s%s", prompt, ColorCyan, help, ColorReset)
-			back += 2 + len(help)
+			back += 2 + utf8.RuneCountInString(help)
 		} else {
 			fmt.Print(prompt)
 		}
@@ -594,11 +594,13 @@ func enableRaw() {
 		return
 	}
 	oldState = st
+	enableConsoleVT()
 	atomic.StoreInt32(&rawMode, 1)
 }
 
 func disableRaw() {
 	atomic.StoreInt32(&rawMode, 0)
+	disableConsoleVT()
 	if oldState != nil {
 		term.Restore(int(os.Stdin.Fd()), oldState)
 	}
@@ -1428,7 +1430,10 @@ func sendWindowSize(conn net.Conn) {
 	}
 	width, height, err := term.GetSize(int(os.Stdin.Fd()))
 	if err != nil {
-		return
+		width, height, err = term.GetSize(int(os.Stdout.Fd()))
+		if err != nil {
+			return
+		}
 	}
 
 	sizeData := []byte{
@@ -1603,7 +1608,8 @@ func (e *Editor) redraw() {
 	// +2 потому что:
 	// 1 строка — header
 	// 1 потому что координаты с 1
-	fmt.Printf("\033[%d;%dH", e.row+2, e.col+1)
+	col := utf8.RuneCountInString(e.lines[e.row][:e.col]) + 1
+	fmt.Printf("\033[%d;%dH", e.row+2, col)
 }
 
 func runEditor(stdinChan <-chan []byte, initial []string) ([]string, bool) {
@@ -1891,10 +1897,8 @@ func escapeMode(stdinChan <-chan []byte) bool {
 				fmt.Printf("%sUsage: connect <host_or_alias>[:port]%s\r\n", ColorYellow, ColorReset)
 				break
 			}
-			if conn != nil {
-				c := conn
-				conn = nil
-				c.Close()
+			if getConn() != nil {
+				closeConn()
 				fmt.Printf("%sClosed previous connection.%s\r\n", ColorCyan, ColorReset)
 			}
 
@@ -2089,14 +2093,10 @@ func escapeMode(stdinChan <-chan []byte) bool {
 
 func readerLoop(c net.Conn) {
 	var tBuf []byte
-	var colorPending []byte
+	var textChunk []byte
 	buf := make([]byte, 4096)
 	disconnect := func() {
 		if clearConnIf(c) {
-			if len(colorPending) > 0 {
-				emit(applyColors(string(colorPending)))
-				colorPending = nil
-			}
 			c.Close()
 			fmt.Printf("\r\n%sConnection closed by remote host.%s\r\n", ColorRed, ColorReset)
 			select {
@@ -2113,35 +2113,8 @@ func readerLoop(c net.Conn) {
 		case outputNotify <- struct{}{}:
 		default:
 		}
-		colorRulesMutex.RLock()
-		hasRules := len(colorRules) > 0
-		colorRulesMutex.RUnlock()
-		if !hasRules {
-			if len(colorPending) > 0 {
-				emit(applyColors(string(colorPending)))
-				colorPending = nil
-			}
-			emit(out)
-			return
-		}
-		colorPending = append(colorPending, out...)
-		cut := bytes.LastIndexByte(colorPending, '\n')
-		if cut < 0 && len(colorPending) <= 4096 {
-			return
-		}
-		if cut < 0 {
-			cut = len(colorPending) - 4096
-		} else {
-			cut++
-		}
-		emit(applyColors(string(colorPending[:cut])))
-		colorPending = colorPending[cut:]
+		emit(applyColors(out))
 	}
-	defer func() {
-		if len(colorPending) > 0 {
-			emit(applyColors(string(colorPending)))
-		}
-	}()
 
 	for {
 		n, err := c.Read(buf)
@@ -2166,13 +2139,13 @@ func readerLoop(c net.Conn) {
 		}
 
 		i := 0
-		var textChunk []byte
+		textChunk = textChunk[:0]
 
 		for i < len(tBuf) {
 			if tBuf[i] == IAC {
 				if len(textChunk) > 0 {
 					flush(textChunk)
-					textChunk = nil
+					textChunk = textChunk[:0]
 				}
 
 				if i+1 >= len(tBuf) {
@@ -2217,7 +2190,12 @@ func readerLoop(c net.Conn) {
 			flush(textChunk)
 		}
 
-		tBuf = tBuf[i:]
+		if i < len(tBuf) {
+			rem := copy(tBuf, tBuf[i:])
+			tBuf = tBuf[:rem]
+		} else {
+			tBuf = tBuf[:0]
+		}
 		if err != nil {
 			disconnect()
 			return
